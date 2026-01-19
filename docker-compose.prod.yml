@@ -1,0 +1,118 @@
+version: '3.8'
+
+# Docker Compose pour VPS avec Traefik/Coolify
+# NE PAS utiliser en local (utiliser docker-compose.yml)
+
+services:
+  # PostgreSQL Database
+  postgres:
+    image: postgres:16-alpine
+    container_name: jitsibot-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: jitsibot_db
+      POSTGRES_USER: jitsibot
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./scripts/init_db.sql:/docker-entrypoint-initdb.d/init.sql
+    networks:
+      - jitsibot-network
+    # PAS de ports exposés publiquement (accès interne uniquement)
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U jitsibot -d jitsibot_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # FastAPI Backend
+  api:
+    build:
+      context: ./api
+      dockerfile: Dockerfile
+    container_name: jitsibot-api
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql+asyncpg://jitsibot:${DB_PASSWORD}@postgres:5432/jitsibot_db
+      DAILY_API_KEY: ${DAILY_API_KEY}
+      GOOGLE_API_KEY: ${GOOGLE_API_KEY}
+      GROQ_API_KEY: ${GROQ_API_KEY}
+      ELEVENLABS_API_KEY: ${ELEVENLABS_API_KEY}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock  # For spawning bot containers
+    networks:
+      - jitsibot-network
+      - coolify  # Réseau Traefik existant
+      - meet.jitsi  # Réseau Jitsi existant (pour bots)
+    # PAS de ports - Traefik s'en charge
+    labels:
+      # Activer Traefik
+      - "traefik.enable=true"
+
+      # Configuration HTTP Router
+      - "traefik.http.routers.jitsibot-api.rule=Host(`api.visio.mindtoreal.com`)"
+      - "traefik.http.routers.jitsibot-api.entrypoints=https"
+      - "traefik.http.routers.jitsibot-api.tls=true"
+      - "traefik.http.routers.jitsibot-api.tls.certresolver=letsencrypt"
+
+      # Configuration Service
+      - "traefik.http.services.jitsibot-api.loadbalancer.server.port=8000"
+
+      # Network Traefik
+      - "traefik.docker.network=coolify"
+
+      # CORS Headers (si nécessaire)
+      - "traefik.http.middlewares.jitsibot-api-headers.headers.accesscontrolallowmethods=GET,POST,PUT,DELETE,OPTIONS"
+      - "traefik.http.middlewares.jitsibot-api-headers.headers.accesscontrolalloworigin=https://admin.visio.mindtoreal.com"
+      - "traefik.http.middlewares.jitsibot-api-headers.headers.accesscontrolallowcredentials=true"
+      - "traefik.http.routers.jitsibot-api.middlewares=jitsibot-api-headers"
+
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # React Dashboard
+  dashboard:
+    build:
+      context: ./dashboard
+      dockerfile: Dockerfile
+    container_name: jitsibot-dashboard
+    restart: unless-stopped
+    environment:
+      # URL API en production
+      VITE_API_URL: https://api.visio.mindtoreal.com
+    networks:
+      - coolify  # Réseau Traefik existant
+    # PAS de ports - Traefik s'en charge
+    labels:
+      # Activer Traefik
+      - "traefik.enable=true"
+
+      # Configuration HTTP Router
+      - "traefik.http.routers.jitsibot-dash.rule=Host(`admin.visio.mindtoreal.com`)"
+      - "traefik.http.routers.jitsibot-dash.entrypoints=https"
+      - "traefik.http.routers.jitsibot-dash.tls=true"
+      - "traefik.http.routers.jitsibot-dash.tls.certresolver=letsencrypt"
+
+      # Configuration Service
+      - "traefik.http.services.jitsibot-dash.loadbalancer.server.port=80"
+
+      # Network Traefik
+      - "traefik.docker.network=coolify"
+
+    depends_on:
+      - api
+
+volumes:
+  postgres-data:
+    driver: local
+
+networks:
+  jitsibot-network:
+    driver: bridge
+
+  # Réseaux externes (déjà existants sur le VPS)
+  coolify:
+    external: true
+  meet.jitsi:
+    external: true
